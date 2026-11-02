@@ -139,6 +139,10 @@ Cloud Messaging, Storage) · **AI:** Google Gemini · **Notifications:** Notifee
 **Bapan Ghosh** — Full-Stack & Cross-Platform Developer
 🌐 [bapanghosh.netlify.app](https://bapanghosh.netlify.app/) · ✉️ rescuensupport@gmail.com
 
+ Playstore Live Link: https://play.google.com/store/apps/details?id=com.officialrescuen.app
+ 
+ Rescuen Website Link: https://rescuen-web.netlify.app/
+
 ## 📄 License
 
 © Bapan Ghosh. All rights reserved. This is proprietary software; it may not be copied,
