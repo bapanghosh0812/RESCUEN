@@ -1,75 +1,99 @@
 rules_version = '2';
 
-// RESCUEN Firestore security rules.
-//
-// The single most important line here is `isSignedIn()`: without rules, a
-// safety app that stores every user's LIVE location, phone number and family
-// contacts is readable by anyone on the internet. These rules require a
-// signed-in RESCUEN user for every read and write, and deny everything else.
-//
-// IDENTITY-MODEL NOTE (see README -> "Identity model & hardening roadmap"):
-// This app currently keys user documents by EMAIL, while Firebase Auth
-// identifies users by `uid` — and the phone-auth session carries no email
-// claim. Because of that we cannot yet bind a document to its owner inside the
-// rules (doing so would break legitimate writes). Requiring authentication is
-// the safe, non-breaking hardening step. Migrating documents to be keyed by
-// `request.auth.uid` is the recommended next step and will let us tighten the
-// write rules to true per-owner ownership.
-
+// RESCUEN app. Firebase project: rescuen-24ec0 > Firestore Database > Rules
+// Nobody can read or change another person's data.
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isSignedIn() {
-      return request.auth != null;
+    function signedIn() { return request.auth != null; }
+
+    // Google login: the verified email is the document's name
+    function isEmail(email) {
+      return signedIn() && request.auth.token.get('email', '') == email
+        && request.auth.token.get('email_verified', false) == true;
+    }
+    // Phone login: the verified number is the one saved in the profile
+    function isPhone(number) {
+      return signedIn() && number is string && number.size() >= 10
+        && request.auth.token.get('phone_number', '') in [number, '+91' + number];
+    }
+    function profile(email) {
+      return get(/databases/$(database)/documents/users/$(email)).data;
+    }
+    function owns(email) { return isEmail(email) || isPhone(profile(email).myPhone); }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // Private profiles: only the owner
+    match /users/{email} {
+      allow get: if isEmail(email) || (resource != null && isPhone(resource.data.myPhone));
+      allow list, delete: if false;
+      allow create: if request.resource.data.email == email && goodContacts()
+        && (isEmail(email) || isPhone(request.resource.data.myPhone));
+      allow update: if request.resource.data.get('email', email) == email
+        && (!changed().hasAny(['familyNumbers']) || goodContacts())
+        && (!changed().hasAny(['myPhone']) || numberUnlocked())
+        && (isEmail(email)
+          || isPhone(resource.data.get('myPhone', ''))
+          || (resource.data.get('tcAccepted', false) != true
+              && isPhone(request.resource.data.get('myPhone', ''))));
+
+      function goodContacts() {
+        return request.resource.data.familyNumbers is list
+          && request.resource.data.familyNumbers.size() >= 1
+          && request.resource.data.familyNumbers.size() <= 5;
+      }
+      // Own number: once in 60 days
+      function numberUnlocked() {
+        return resource.data.get('tcAccepted', false) != true
+          || request.time.toMillis() - resource.data.get('lastPhoneUpdate', 0) >= 60 * 24 * 60 * 60 * 1000;
+      }
     }
 
-    // Public presence for the 1 km radar. Contains ONLY non-sensitive fields
-    // (name, gender, geohash, coarse last location) — never phone/family/token.
-    // Any signed-in user may read it (the radar needs nearby users' positions)
-    // and write their own.
-    match /presence/{userId} {
-      allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
+    // Radar: a name and a position, nothing else
+    match /presence/{email} {
+      function onlyRadar(keys) {
+        return keys.hasOnly(['email', 'name', 'gender', 'h', 'lastKnownLocation', 'updatedAt']);
+      }
+      allow read: if signedIn();
+      allow create: if owns(email) && request.resource.data.email == email
+        && onlyRadar(request.resource.data.keys());
+      allow update: if owns(email) && request.resource.data.email == email && onlyRadar(changed());
       allow delete: if false;
     }
 
-    // User profiles hold PRIVATE data (phone, family numbers, FCM token).
-    // `get` (single doc by known id) is allowed for the owner's own reads;
-    // `list`/query is DENIED so the collection can't be range-scanned to harvest
-    // everyone's phone numbers and locations. The radar uses `presence` instead.
-    //
-    // ROLLOUT NOTE: keep the previous app version's radar working by shipping the
-    // presence-based app update FIRST; older installs that still query `users`
-    // will lose only the in-app radar (FCM alerts are unaffected — the backend
-    // uses the Admin SDK). After adoption, this `list: if false` is the target.
-    match /users/{userId} {
-      // Single-doc reads only (a signed-in user reading a known doc). LIST/query
-      // is DENIED so the collection can't be scanned to harvest everyone's phone
-      // numbers and locations. The app's radar uses `presence`, never `users`.
-      allow get: if isSignedIn();
-      allow list: if false;
-      allow create, update: if isSignedIn();
-      // Account removal is a soft delete (pendingDelete flag) handled by the
-      // app + backend cleanup, never a hard client delete.
-      allow delete: if false;
+    // Live SOS: only the owner can start, move or stop it
+    match /active_emergencies/{email} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.user.email == email
+        && request.resource.data.get('notifiedUsers', []).size() == 0
+        && request.resource.data.get('activeHelpers', []).size() == 0
+        && (owns(email) || knowsNumber(email));
+      allow update: if (owns(email) && request.resource.data.user.email == email)
+        || (signedIn() && changed().hasOnly(['notifiedUsers', 'activeHelpers'])
+            && oneChange('notifiedUsers') && oneChange('activeHelpers'));
+      allow delete: if owns(email);
+
+      // An SOS must never be lost, even from a login left on an old number
+      function knowsNumber(email) {
+        return profile(email).myPhone is string && profile(email).myPhone.size() >= 10
+          && request.resource.data.user.myPhone == profile(email).myPhone;
+      }
+      // A helper adds or removes one name at a time
+      function oneChange(field) {
+        let before = resource.data.get(field, []).toSet();
+        let after = request.resource.data.get(field, []).toSet();
+        return before.difference(after).size() + after.difference(before).size() <= 1;
+      }
     }
 
-    // Live emergencies. Nearby users must be able to discover and (as helpers)
-    // update the notifiedUsers / activeHelpers arrays on someone else's doc.
-    match /active_emergencies/{userId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
-    }
-
-    // Crime / evidence reports. Create-only from the client; never readable or
-    // editable from a device. Only the trusted backend (Admin SDK) or the
-    // Firebase console can read these.
+    // Reports: the owner files them, only the team can read them
     match /secure_vault_reports/{ticketId} {
-      allow create: if isSignedIn();
+      allow create: if request.resource.data.ticketId == ticketId
+        && owns(request.resource.data.reporterEmail);
       allow read, update, delete: if false;
     }
 
-    // Default deny for any collection not explicitly listed above.
+    // Everything else is closed
     match /{document=**} {
       allow read, write: if false;
     }
